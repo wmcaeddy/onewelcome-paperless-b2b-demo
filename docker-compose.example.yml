@@ -83,7 +83,9 @@ services:
       PAPERLESS_TOKEN: ${PAPERLESS_TOKEN}
       PAPERLESS_API: "http://paperless-webserver:8000"
       PAPERLESS_HOST: "paperless.<your-domain>"      # must match PAPERLESS_URL host
-      TEMPLATE_GROUP: "Despair"                      # existing org group whose permissions are copied
+      DM_ROLES_PATH: "/users/{id}/roles?allProperties=true&pageSize=100&pageNumber=1"
+      TEMPLATE_READ: "Template-Read"                 # view-only template group
+      TEMPLATE_WRITE: "Template-Write"               # read-write template group
       AUTO_PROVISION: "1"
       AUTOSHARE: "1"
       AUTOSHARE_INTERVAL: "10"
