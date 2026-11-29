@@ -1,6 +1,6 @@
 # OneWelcome B2B × Paperless-ngx — Reproduction Runbook
 
-> **New: Railway.com deployment.** The demo now also runs on Railway.com as a single all-in-one container (Paperless-ngx + SQLite + embedded Redis + claims-hook) with **Read / Write** role-based access (`<Org>-Read` / `<Org>-Write`). See **[README-railway.md](README-railway.md)**. The runbook below describes the original Docker host + Cloudflare Tunnel setup.
+> **Railway.com deployment:** for the single-container setup (Paperless-ngx + SQLite + embedded Redis + claims-hook in one service) see **[README-railway.md](README-railway.md)**. This runbook covers the **Docker Compose host + Cloudflare Tunnel** setup. Both use the same `claims-hook/` code and the same **Read / Write** access model (`<Org>-Read` / `<Org>-Write`).
 
 > Generic, anonymised write-up of a demo setup. All tenant names, domains, IDs and secrets are placeholders.
 
@@ -12,17 +12,17 @@ Step-by-step record of how the OneWelcome (OIP) B2B demo with Paperless-ngx was 
 
 ## 0. Overview
 
-**Goal:** External partner organizations managed in OneWelcome DMv2 automatically get their own isolated space in Paperless-ngx.
+**Goal:** External partner organizations managed in OneWelcome DMv2 automatically get their own isolated space in Paperless-ngx, with **Read-Only (`<Org>-Read`)** or **Read-Write (`<Org>-Write`)** permissions driven by the user's DMv2 access role.
 
 | Component | Role |
 |---|---|
-| OneWelcome **DMv2** | Source of truth: organizations, users, memberships, access role `Paperless-User` |
+| OneWelcome **DMv2** | Source of truth: organizations, users, memberships, and access roles (`Paperless-User` → `ReadWrite`, `Paperless-Read` → `Read`) |
 | OneWelcome **Access** | OIDC server for the `Paperless-ngx` client; calls a *User Details Customization* hook at each login |
 | **Tulip** login (IdP `<tulip-idp-id>`) | Authenticates the users (DMv2 users live here) |
-| **claims-hook** (Docker) | Webhook: looks up the user's DMv2 organizations → returns `groups` claim; auto-provisions org spaces in Paperless; auto-shares uploads |
-| **Paperless-ngx** | Document app; OIDC login + group sync; per-org group, tag, storage path, workflow |
+| **claims-hook** (Docker) | Webhook: looks up the user's DMv2 organizations **and** Paperless access role → returns `groups` claim (`<Org>-Read` or `<Org>-Write`); auto-provisions org spaces in Paperless; auto-shares uploads |
+| **Paperless-ngx** | Document app; OIDC login + group sync; per-org `<Org>-Read` / `<Org>-Write` groups, tag, storage path, workflow |
 
-**Login flow (simplified):** User → Paperless → Access (OIDC) → Tulip login → Access calls claims-hook → hook asks DMv2 for the user's orgs → hook ensures org space in Paperless → returns `groups: ["<Org>"]` → Paperless syncs user into that group.
+**Login flow (simplified):** User → Paperless → Access (OIDC) → Tulip login → Access calls claims-hook → hook asks DMv2 for the user's orgs **and** access role (`Read` or `Write`) → hook ensures `<Org>-Read` & `<Org>-Write` space in Paperless → returns `groups: ["<Org>-Write"]` (or `["<Org>-Read"]`) → Paperless syncs user into that group.
 
 **Environment used**
 
@@ -48,7 +48,7 @@ flowchart LR
   U([Partner user<br/>e.g. Alice @ Wonderland])
 
   subgraph OIP["OneWelcome (tenant)"]
-    DM["DMv2<br/>organizations · users · memberships"]
+    DM["DMv2<br/>organizations · users · roles"]
     ACC["Access (OIDC server)<br/>client: Paperless-ngx<br/>User Details Customization hook"]
     TUL["Tulip login<br/>(IdP)"]
     SVC["Service client<br/>client credentials<br/>correlation:user/org:get"]
@@ -66,7 +66,7 @@ flowchart LR
   ACC -- "authenticate" --> TUL
   ACC -- "POST user + claims<br/>(each login)" --> CF --> HOOK
   HOOK -. "token" .-> SVC
-  HOOK -- "GET /users/{id}/organizations" --> DM
+  HOOK -- "GET /users/{id}/organizations<br/>GET /users/{id}/roles" --> DM
   HOOK -- "REST API (provisioner token)<br/>create org space · share uploads" --> PL
   HOOK --- DATA
 ```
@@ -76,9 +76,9 @@ flowchart LR
 | Paperless → Access | Standard OIDC login (authorization code) | Paperless `PAPERLESS_SOCIALACCOUNT_PROVIDERS` ↔ Access web client *Paperless-ngx* (§1, §6.1) |
 | Access → Tulip | Access delegates authentication to the Tulip IdP | Web client → *Identity provider* (§1) |
 | Access → claims-hook | At every login (token + userinfo) Access POSTs the user and claims; the hook may add claims | Access *Web Hooks* + client OIDC config (§4) |
-| claims-hook → DMv2 | Reads the user's organizations (enabled, membership valid today) | Service client (§3), `DM_BASE`, `OIP_TOKEN_URL` |
-| claims-hook → Paperless API | Creates the org's group/tag/storage path/workflow if missing; shares new uploads with the uploader's org | `PAPERLESS_TOKEN`, `PAPERLESS_API` (§5) |
-| Paperless | Syncs the user's groups from the `groups` claim | `PAPERLESS_SOCIAL_ACCOUNT_SYNC_GROUPS=true` (§6.1) |
+| claims-hook → DMv2 | Reads the user's active organizations (`/users/{id}/organizations`) and assigned roles (`/users/{id}/roles`) | Service client (§3), `DM_BASE`, `DM_ROLES_PATH`, `OIP_TOKEN_URL` |
+| claims-hook → Paperless API | Creates `<Org>-Read` & `<Org>-Write` groups, `<Org>` tag, storage path and `<Org> - access (Read/Write)` workflow if missing; shares new uploads with `<Org>-Read` (view) and `<Org>-Write` (view+change) | `PAPERLESS_TOKEN`, `PAPERLESS_API` (§5) |
+| Paperless | Syncs the user's groups from the `groups` claim (`["<Org>-Write"]` or `["<Org>-Read"]`) | `PAPERLESS_SOCIAL_ACCOUNT_SYNC_GROUPS=true` (§6.1) |
 
 ### Login sequence
 
@@ -99,25 +99,27 @@ sequenceDiagram
     ACC->>HOOK: POST {user.id, client.id, claims}
     HOOK->>DM: GET /users/{id}/organizations
     DM-->>HOOK: ["Wonderland"]
-    HOOK->>PL: create Wonderland space if missing
-    HOOK-->>ACC: claims + groups:["Wonderland"]
-    ACC-->>PL: ID token / userinfo with groups
-    PL-->>U: dashboard — Wonderland documents only
+    HOOK->>DM: GET /users/{id}/roles?allProperties=true
+    DM-->>HOOK: role "Paperless-User" (permission "ReadWrite") -> right="Write"
+    HOOK->>PL: ensure Wonderland-Read, Wonderland-Write, tag, storage path, workflow
+    HOOK-->>ACC: claims + groups:["Wonderland-Write"]
+    ACC-->>PL: ID token / userinfo with groups:["Wonderland-Write"]
+    PL-->>U: dashboard — Wonderland documents (Read+Write)
 ```
 
-### Worked example — onboarding a new partner "Wonderland"
+### Worked example — onboarding a new partner "Wonderland" with Read/Write roles
 
 | Step | Who / where | Result |
 |---|---|---|
-| 1 | Admin, DMv2: create org **Wonderland**, attach access role **Paperless-User** | Org exists in OneWelcome |
-| 2 | Admin, DMv2: invite **Alice** into Wonderland | Alice sets her password (Tulip) |
+| 1 | Admin, DMv2: create org **Wonderland**, attach access roles **Paperless-User** (`ReadWrite`) and/or **Paperless-Read** (`Read`) | Org exists in OneWelcome |
+| 2 | Admin, DMv2: invite **Alice** (`Paperless-User`) and **Bob** (`Paperless-Read`) into Wonderland | Users set their passwords (Tulip) |
 | 3 | Alice opens Paperless and signs in | Access calls the hook |
-| 4 | claims-hook asks DMv2 | `GROUPS <alice-id>: ['Wonderland']` |
-| 5 | claims-hook → Paperless API (first Wonderland login only) | `PROVISION group/tag/storage path/workflow 'Wonderland' created` |
-| 6 | Paperless group sync | Alice ∈ group *Wonderland* |
-| 7 | Alice uploads `Alice_in_Wonderland.pdf` | within ~10 s: `AUTOSHARE doc … -> ['Wonderland']` |
-| 8 | Bob (Wonderland) / Robinson (Despair) log in | Bob sees the file; Robinson does not |
-| 9 | Admin ends Alice's membership in DMv2 | next login: `groups: []` → access removed |
+| 4 | claims-hook queries DMv2 orgs + roles | `GROUPS <alice-id>: right=Write orgs=['Wonderland'] -> ['Wonderland-Write']` |
+| 5 | claims-hook → Paperless API (first Wonderland login only) | Creates groups `Wonderland-Read` & `Wonderland-Write`, tag `Wonderland`, storage path `Wonderland`, workflow `Wonderland - access (Read/Write)` |
+| 6 | Paperless group sync | Alice ∈ `Wonderland-Write`; Bob (when he logs in) ∈ `Wonderland-Read` |
+| 7 | Alice uploads `Alice_in_Wonderland.pdf` | within ~10 s: `AUTOSHARE doc … -> ['Wonderland']` (`view`: `Wonderland-Read` + `Wonderland-Write`; `change`: `Wonderland-Write`) |
+| 8 | Bob (`Wonderland-Read`) and Robinson (`Despair-Write`) log in | Bob can **view** (but not edit/delete) the file; Robinson sees nothing |
+| 9 | Admin removes Alice's role or ends her org membership in DMv2 | next login: `groups: []` → all org access removed |
 
 No Paperless admin action is needed for steps 3–9.
 
@@ -143,7 +145,7 @@ Access Admin → **Configuration → Web clients** → client **Paperless-ngx**.
 
 ---
 
-## 2. OneWelcome DMv2 — application, role, organizations
+## 2. OneWelcome DMv2 — application, roles, organizations
 
 DM-UI, context **root**.
 
@@ -153,16 +155,17 @@ Applications → **Add application → Federated application** → select **Pape
 - ☑ Show application in Self Service portal
 - Permissions tab → Add: `Read` (`paperless:read`), `ReadWrite` (`paperless:readwrite`)
 
-### 2.2 Access role
-Access Roles → **Add access role** `Paperless-User` → Add applications → Paperless-ngx → permission **ReadWrite**.
+### 2.2 Access roles
+- **`Paperless-User` (Read/Write)**: Access Roles → **Add access role** `Paperless-User` → Add applications → Paperless-ngx → permission **`ReadWrite`**.
+- **`Paperless-Read` (Read-only)**: Access Roles → **Add access role** `Paperless-Read` → Add applications → Paperless-ngx → permission **`Read`**.
 
 ### 2.3 Organizations (partners)
 For each partner org (demo: **Despair**, **Stark**, **Wonderland**):
-1. Organizations → **Add organization** (simple name, no slashes — it becomes the Paperless group/tag/folder name).
-2. Organization → **Access Roles** → *Add access roles to organization* → `Paperless-User`.
-3. Switch context to the org → Users → **Invite user** → assign `Paperless-User` → Send invite.
+1. Organizations → **Add organization** (simple name, no slashes — it becomes the Paperless group prefix/tag/folder name).
+2. Organization → **Access Roles** → *Add access roles to organization* → `Paperless-User` (and `Paperless-Read` if used).
+3. Switch context to the org → Users → **Invite user** → assign `Paperless-User` (or `Paperless-Read`) → Send invite.
 
-> DMv2 permissions (`paperless:readwrite`) appear in the **access token** only; they are not used by Paperless. Org membership drives access.
+> Org membership decides **which** space a user gets; the access role decides **Read or Write**. The hook reads both from DMv2 (`/users/{id}/organizations` and `/users/{id}/roles`). If a user holds both roles, `Write` wins; with no Paperless role the user gets `groups: []`.
 
 ---
 
@@ -178,8 +181,12 @@ Access Admin → Web clients → **Add Web client**
 | Grant type | **Client credentials** only |
 | Default scopes | `correlation:user:get`, `correlation:organization:get` |
 
-DM API used by the hook: `GET https://<tenant>.gw.<oip-region-domain>/dm/correlation/api/v1/users/{userId}/organizations`
-Token endpoint: `https://<tenant>.gw.<oip-region-domain>/oauth/token`
+DM APIs used by the hook:
+- Organizations: `GET https://<tenant>.gw.<oip-region-domain>/dm/correlation/api/v1/users/{userId}/organizations?allProperties=true&pageSize=100&pageNumber=1`
+- Roles: `GET https://<tenant>.gw.<oip-region-domain>/dm/correlation/api/v1/users/{userId}/roles?allProperties=true&pageSize=100&pageNumber=1`
+- Token endpoint: `https://<tenant>.gw.<oip-region-domain>/oauth/token`
+
+> Note: `/users/{userId}/access-roles` returns HTTP 511 (`not_found`) on the DMv2 Correlation API; `/users/{userId}/roles?allProperties=true` is the active endpoint and embeds the application permissions (`ReadWrite` / `Read`) and role assignment validity dates (`relationships[].startDate` / `endDate`).
 
 ---
 
@@ -224,9 +231,11 @@ Folder: `/opt/paperless/` (same compose project as Paperless).
 ├── docker-compose.env          # Paperless settings
 ├── .env                        # secrets (chmod 600)
 ├── claims-hook/
-│   ├── app.py                  # webhook: DMv2 lookup → groups claim (+ cache fallback)
-│   ├── provision.py            # create org group/tag/storage path/workflow in Paperless
-│   └── autoshare.py            # share new uploads with owner's org (every 10 s)
+│   ├── app.py                  # webhook: DMv2 orgs + roles → <Org>-Read / <Org>-Write (+ cache fallback)
+│   ├── provision.py            # create <Org>-Read, <Org>-Write, tag, storage path, workflow
+│   ├── autoshare.py            # share new uploads: <Org>-Read (view), <Org>-Write (view+change), every 10 s
+│   ├── Dockerfile              # Railway all-in-one image only (not used by Docker Compose)
+│   └── asgi_wrapper.py         # Railway all-in-one image only (not used by Docker Compose)
 └── claims-hook-data/           # groups-cache.json, autoshare-state.json
 ```
 
@@ -257,7 +266,9 @@ Full stack: see [`docker-compose.example.yml`](docker-compose.example.yml). The 
       PAPERLESS_TOKEN: ${PAPERLESS_TOKEN}
       PAPERLESS_API: "http://paperless-webserver:8000"
       PAPERLESS_HOST: "paperless.<your-domain>"      # must match PAPERLESS_URL host
-      TEMPLATE_GROUP: "Despair"
+      DM_ROLES_PATH: "/users/{id}/roles?allProperties=true&pageSize=100&pageNumber=1"
+      TEMPLATE_READ: "Template-Read"                 # view-only template group (§6.2)
+      TEMPLATE_WRITE: "Template-Write"               # read-write template group (§6.2)
       AUTO_PROVISION: "1"
       AUTOSHARE: "1"
       AUTOSHARE_INTERVAL: "10"
@@ -274,9 +285,13 @@ PAPERLESS_TOKEN=<API token of Paperless user "provisioner">
 ```
 
 ### 5.4 Logic summary
-- **app.py** — validates secret path; only for `PAPERLESS_CLIENT_ID`; gets client-credentials token (cached); `GET /users/{id}/organizations`; keeps only `status == ENABLED` orgs with a currently valid `is_member_of` relationship (start/end dates); excludes `root`; calls `provision.ensure_orgs()`; adds `claims.groups`. On DMv2 failure → last-known groups from `/data/groups-cache.json`, else claims unchanged. Logs with secret masked.
-- **provision.py** — for each org name, if missing in Paperless: group (permissions copied from `TEMPLATE_GROUP`), tag (no auto-match, view+change for group), storage path `<Org>/{{ created_year }}/{{ title }}`, workflow `<Org> - share with org` (triggers: consume path `*/<org>/*` or document added with tag; action: assign tag, storage path, view+change group). Uses `Accept: application/json` (Paperless 3.3.1 accepts API v9/v10 only). In-memory "done" cache → restart hook if an org space is deleted manually (or apply the self-healing `ensure_orgs` variant).
-- **autoshare.py** — every 10 s one GET of newest documents (`ordering=-id`, filtered client-side by `id > last_id`; v3.3.1 has no `id__gt`); for new docs owned by a non-superuser in an org group → `bulk_edit set_permissions` (merge) + `modify_tags` add org tag. State in `/data/autoshare-state.json`.
+Same code as the Railway deployment ([README-railway.md](README-railway.md) §5.4); only `PAPERLESS_API` differs (`http://paperless-webserver:8000` here, `http://127.0.0.1:8000` on Railway).
+- **app.py** — validates secret path; only for `PAPERLESS_CLIENT_ID`; gets client-credentials token (cached); calls:
+  1. `GET /users/{id}/organizations?allProperties=true&pageSize=100&pageNumber=1` → keeps `status == ENABLED` orgs with a currently valid `is_member_of` relationship (start/end dates), excluding `root`.
+  2. `GET /users/{id}/roles?allProperties=true&pageSize=100&pageNumber=1` (`DM_ROLES_PATH`) → keeps `status == ENABLED` roles with a currently valid `is_assigned_to` relationship; matches all lower-cased strings against `WRITE_TOKENS` (`paperless:readwrite,paperless-user,readwrite`) or `READ_TOKENS` (`paperless:read,paperless-read,read`). `Write` wins if a user holds both.
+  - If `right` and `orgs` are present → `provision.ensure_orgs(orgs)` and `claims["groups"] = [f"{o}-{right}" for o in orgs]`; otherwise `claims["groups"] = []`. On DMv2 failure → last-known groups from `/data/groups-cache.json`, else claims unchanged. Logs with secret masked.
+- **provision.py** — for each org `<Org>`, idempotently creates: group `<Org>-Read` (permissions cloned from `TEMPLATE_READ`), group `<Org>-Write` (cloned from `TEMPLATE_WRITE`), tag `<Org>` and storage path `<Org>` (`<Org>/{{ created_year }}/{{ title }}`) with object permissions `view = [Read, Write]`, `change = [Write]` (existing legacy tags/storage paths are migrated via `PATCH`), and workflow `<Org> - access (Read/Write)` (triggers: consume path `*/<org>/*` or document added with tag `<Org>`; action: assign tag, storage path, `view = [Read, Write]`, `change = [Write]`). Any legacy `<Org> - share with org` workflow is disabled. Uses `Accept: application/json` (Paperless 3.3.1 accepts API v9/v10 only). In-memory "done" cache → restart hook if an org space is deleted manually.
+- **autoshare.py** — every 10 s one GET of newest documents (`ordering=-id`, filtered client-side by `id > last_id`); an org is a tag `<Org>` that has both `<Org>-Read` and `<Org>-Write` groups; for new docs owned by a non-superuser member of those groups → `bulk_edit set_permissions` (merge: `view` to `<Org>-Read` + `<Org>-Write`, `change` to `<Org>-Write`) + `modify_tags` add `<Org>` tag. State in `/data/autoshare-state.json`.
 
 ### 5.5 Expose via Cloudflare Tunnel
 `hook.<your-domain>` → `http://localhost:8080`. Health check: `GET https://hook.<your-domain>/` → `ok`.
@@ -329,18 +344,37 @@ Apply with `docker compose up -d webserver`.
 - The setting applies to **all** logouts, including local accounts such as `admin`: they pass briefly through OneWelcome (no session to end) and land back on the Paperless sign-in page.
 - Single sign-out also ends the OneWelcome session for any other app using it in the same browser.
 
-### 6.2 Template org space (first org created manually, others auto-provisioned)
-- **Group `Despair`** — all permissions on Document, Tag, Correspondent, DocumentType, StoragePath, SavedView, UISettings, Note, CustomField. **No** User/Group/Workflow/Admin rights; never superuser.
-- **Tag `Despair`** — matching *None*; edit permission: group Despair.
-- **Storage path `Despair`** — `Despair/{{ created_year }}/{{ title }}`; matching *None*; edit: group Despair.
-- **Workflow `Despair - share with org`** — created via API (UI keyboard shortcuts interfere with typing `/`):
-```json
-{"name":"Despair - share with org","order":0,"enabled":true,
- "triggers":[{"type":1,"sources":[1,2,3],"filter_path":"*/despair/*"},
-             {"type":2,"sources":[1,2,3],"filter_has_tags":[<tag_id>]}],
- "actions":[{"type":1,"assign_tags":[<tag_id>],"assign_storage_path":<sp_id>,
-             "assign_view_groups":[<group_id>],"assign_change_groups":[<group_id>]}]}
+### 6.2 Template groups (`Template-Read` / `Template-Write`)
+`provision.py` clones permissions from two template groups when it creates `<Org>-Read` / `<Org>-Write`. Create them once (together with the `provisioner` API token from §5.6, if not done yet) — same snippet as [README-railway.md](README-railway.md) §6.4:
+```bash
+cd /opt/paperless
+docker compose exec webserver python3 manage.py shell -c '
+from django.contrib.auth.models import User, Group, Permission
+from rest_framework.authtoken.models import Token
+
+# 1. Provisioner superuser & API token
+u, _ = User.objects.get_or_create(username="provisioner", defaults={"email": "provisioner@localhost", "is_superuser": True, "is_staff": True})
+u.is_superuser = True; u.is_staff = True; u.save()
+tok, _ = Token.objects.get_or_create(user=u)
+print("PAPERLESS_TOKEN =", tok.key)
+
+# 2. Template-Write (36 permissions: full CRUD on documents, tags, correspondents, documenttypes, storagepaths, notes, customfields, savedviews, uisettings)
+models = ("correspondent", "customfield", "document", "documenttype", "note", "savedview", "storagepath", "tag", "uisettings")
+write_perms = list(Permission.objects.filter(content_type__model__in=models))
+read_perms  = [p for p in write_perms if p.codename.startswith("view_") or "uisettings" in p.codename]
+
+tw, _ = Group.objects.get_or_create(name="Template-Write")
+tw.permissions.set(write_perms)
+
+tr, _ = Group.objects.get_or_create(name="Template-Read")
+tr.permissions.set(read_perms)
+print("Template-Write perms:", tw.permissions.count(), "Template-Read perms:", tr.permissions.count())
+'
+# put the printed token into .env as PAPERLESS_TOKEN (if new) — never commit it
 ```
+Expected: `Template-Write` 36 permissions, `Template-Read` 12 (view-only on the same models, plus UI settings so users can save their preferences). Neither template has User/Group/Workflow/Admin rights; never superuser. Users do **not** join the template groups — they only serve as permission sources.
+
+No org space needs to be created manually: the first login of a user in a new org creates `<Org>-Read`, `<Org>-Write`, tag, storage path and workflow automatically.
 
 > Paperless never creates groups from the claim — the hook's `provision.py` does it.
 > Users cannot open the per-document permission dialog (403 on `/api/users/`) — intentional, to avoid cross-org user listing; `autoshare.py` handles sharing.
@@ -351,11 +385,11 @@ Apply with `docker compose up -d webserver`.
 
 | Test | Expected |
 |---|---|
-| `docker logs --tail 30 paperless-claims-hook` after a login | `HOOK REQUEST from /oauth/v1/token` and `/userinfo`, `DM ORGS RESPONSE …`, `GROUPS <id>: ['<Org>']` |
-| New org + first user login | 4 × `PROVISION … '<Org>' created`; user in group `<Org>` (log in twice if sync ran before creation) |
-| Upload as org user | `AUTOSHARE doc <id> '<title>' -> ['<Org>']` within ~10 s; other orgs can't see it |
+| `docker logs --tail 30 paperless-claims-hook` after a login | `HOOK REQUEST from /oauth/v1/token` and `/userinfo`, `DM ORGS RESPONSE …`, `DM ROLES RESPONSE …`, `GROUPS <id>: right=Write orgs=['<Org>'] -> ['<Org>-Write']` |
+| New org + first user login | `PROVISION …` lines for `<Org>-Read`, `<Org>-Write`, tag, storage path, workflow `<Org> - access (Read/Write)`; user in `<Org>-Write` or `<Org>-Read` (log in twice if sync ran before creation) |
+| Upload as `<Org>-Write` user | `AUTOSHARE doc <id> '<title>' -> ['<Org>']` within ~10 s; `<Org>-Read` can view, `<Org>-Write` can view+edit, other orgs can't see it |
 | Remove user from group in Paperless, log in again | Group restored (DMv2 is source of truth) |
-| End membership in DMv2 (end date in past) | `groups: []` → group removed at next login |
+| Remove the user's Paperless role or end org membership in DMv2 (end date in past) | `groups: []` → group removed at next login |
 | Partner login → Logout → Partner login | OneWelcome asks for credentials again (single sign-out) |
 | Local `admin` → Logout | Brief redirect via OneWelcome, back on the Paperless sign-in page |
 | Access Admin → Activity | No `USER DETAILS CUSTOMIZATION WEB HOOK FAILED` events |
