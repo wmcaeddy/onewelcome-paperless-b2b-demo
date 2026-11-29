@@ -1,5 +1,7 @@
 # OneWelcome B2B × Paperless-ngx — Reproduction Runbook
 
+> **New: Railway.com deployment.** The demo now also runs on Railway.com as a single all-in-one container (Paperless-ngx + SQLite + embedded Redis + claims-hook) with **Read / Write** role-based access (`<Org>-Read` / `<Org>-Write`). See **[README-railway.md](README-railway.md)**. The runbook below describes the original Docker host + Cloudflare Tunnel setup.
+
 > Generic, anonymised write-up of a demo setup. All tenant names, domains, IDs and secrets are placeholders.
 
 Step-by-step record of how the OneWelcome (OIP) B2B demo with Paperless-ngx was built, so it can be rebuilt later.
